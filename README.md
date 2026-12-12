@@ -1,8 +1,98 @@
-# 甲状腺超声结节分割、属性识别与描述生成
+# 甲状腺超声结节分割
 
-基于普通 CNN、动态蛇形卷积（DSConv）和上下文注意力的分割实现，以及属性识别与描述生成的后续研究方案。
+本项目从灰度超声图像预测结节掩膜和边界，按患者划分数据，在原图分辨率上评估。我们研究如何利用全图语义识别结节边缘，并在细化时减少目标定位错误。
 
-> 状态：当前增强版视觉分割已实现：三层全局注意力、双尺度上下文、每尺度三步蛇形特征细化、超声增强及可选 TTA。本文第 2—5 节的结构图与尺寸按 `configs/full.json` 和当前代码同步；属性/风险分类、结构化事实及语言报告仍为未实现的后续规划。已通过功能测试和小批量冒烟验证，尚未完成正式训练或精度验收，不声称 Dice 提升。运行说明见 `SEGMENTATION.md`，早期验证记录见 `VALIDATION.md`。
+| 模型 | 细化方式 | 训练配置 |
+| --- | --- | --- |
+| Edge Global | 融合局部边缘与 16 个全局特征，修正一次分割 logits | [edge_global.json](configs/edge_global.json) |
+| Edge Local | 保留相同主干和局部边缘分支，关闭新增的全局读取 | [edge_local.json](configs/edge_local.json) |
+| Relation V1 Aligned | 在 /8、/4 两个尺度各执行三次区域关系细化 | [relation_v1_aligned.json](configs/relation_v1_aligned.json) |
+| A2 Aligned | 用普通卷积混合替代 V1 的关系注意力 | [relation_v1_a2_aligned.json](configs/relation_v1_a2_aligned.json) |
+| Full | 双尺度蛇形卷积与局部上下文注意力 | [full.json](configs/full.json) |
+
+## 快速开始
+
+使用 Python 3.10 或更高版本，按目标 CPU 或 CUDA 环境安装 PyTorch。在仓库根目录执行以下命令。
+
+```bash
+python -m pip install -r requirements-seg.txt
+python -m unittest discover -s tests -v
+```
+
+按[数据准备说明](SEGMENTATION.md)组织图像和掩膜。首次划分时运行下方命令。已有固定划分的实验直接复用 `artifacts/splits/` 下的 `train.jsonl`、`val.jsonl` 和 `test.jsonl`。
+
+```bash
+python -m data.prepare --root data --out artifacts/splits --seed 42
+```
+
+下列两条训练命令分别启动独立实验。数据目录默认为 `data/`，可用 `--data-root` 和 `--splits` 指定其他路径。
+
+```bash
+python -u train.py --config configs/edge_global.json --device cuda
+python -u train.py --config configs/edge_local.json --device cuda
+```
+
+两组使用 1024×1024 画布、batch 16、AdamW、初始学习率 3e-4、余弦退火和 100 轮训练。第 1–15 轮训练主分割和两个粗分割头。第 16–25 轮将修正系数和边界损失系数从 0.1 逐步提升到 1。第 25 轮起，训练程序按验证 Dice 保存 `best.pt`，每轮结束更新 `last.pt`。
+
+用保存的配置恢复训练，或在验证集上评估最佳权重。Edge Local 的对应目录为 `runs/edge_local/`。
+
+```bash
+python -u train.py --config runs/edge_global/config.json --resume runs/edge_global/last.pt --device cuda
+python evaluate.py --checkpoint runs/edge_global/best.pt --split val --device cuda --out artifacts/edge_global_val
+```
+
+## Edge Global 如何结合边缘与全图语义
+
+编码器 /4 的浅层特征和解码器 /4 的特征拼接后，经两层卷积形成 32 通道的局部表示。Edge Global 在 /8 生成查询，从 Transformer 的 /32 特征中读取全局上下文。池化时仅统计有效视野内的特征，空网格会被屏蔽。
+
+```mermaid
+flowchart LR
+    S["编码器 /4"] --> L["局部边缘特征"]
+    D["解码器 /4"] --> L
+    D --> P["主分割 logits"]
+    L --> Q["池化查询 /8"]
+    T["Transformer /32"] --> K["4×4 有效区域池化"]
+    K --> A["交叉注意力"]
+    Q --> A
+    A --> C["上采样至 /4"]
+    C --> B["边缘概率"]
+    L --> B
+    C --> R["有界修正"]
+    L --> R
+    B --> R
+    P --> O["相加并恢复输入尺寸"]
+    R --> O
+```
+
+令 $Z$ 为主分割 logits，$B$ 为边缘概率，$D$ 为局部细节修正，$S$ 为全局语义修正。最终输出在 /4 上计算，再通过双线性插值恢复到输入尺寸。
+
+$$
+Z_{out} = Z + \alpha \tanh(S + B \odot D)
+$$
+
+单次修正的绝对值上限为 $\alpha$。两个粗分割头只参与辅助监督。Edge Local 保留主干 Transformer，通过 `use_context=false` 关闭额外的交叉注意力，令 $S=0$，并直接从局部特征预测边缘。两组的差值用于评估新增全局读取的收益。[模块实现](models/edge_global.py)
+
+### 运行验证
+
+RTX 6000D 上的 55 项测试全部通过。两组分别用 FP16、1024×1024 输入和 batch 16 跑了 2 批训练、1 批验证，并重新加载了权重。小批验证临时跳过预热，以覆盖完整分支。两组的完整训练精度待评估。
+
+| 模型 | 参数量 | 小批训练峰值已分配显存 |
+| --- | ---: | ---: |
+| Edge Global | 9,843,013 | 9.57 GiB |
+| Edge Local | 9,825,541 | 9.13 GiB |
+
+## 已完成的验证集实验
+
+两次实验使用相同的患者划分，验证集共 231 位患者、450 张图。每行列出该次运行验证 Dice 最高时同一个 checkpoint 的结果，阈值为 0.5，边界容差为 2 个原图像素。
+
+| 运行 | 最佳轮次 | Dice ↑ | IoU ↑ | Boundary F1 ↑ | HD95 ↓（原图像素） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| full_local | 74 / 100 | 0.8943 | 0.8305 | 0.5243 | 20.56 |
+| relation_v1_aligned | 84 / 100 | 0.8925 | 0.8297 | 0.5270 | 19.51 |
+
+V1 Aligned 的边界指标略好，整体 Dice 低 0.18 个百分点。在 SYFNA 中心的 133 张验证图上，V1 Aligned 有 5 张预测与标注完全无重叠，Full 有 2 张。Edge 实验将检查有界修正能否减少这类定位错误。以上结果来自单个随机种子，V1 Aligned 还使用了 Full 实验中没有的 15 轮预热和 10 轮渐进启用。
+
+Relation V1 的单尺度配置、消融方法、窗口分组与双尺度训练记录见 [V1 使用说明](docs/relation_v1.md)、[性能测试](docs/relation_v1_performance.md)和[对齐实验](docs/relation_v1_alignment.md)。下文第 2–5 节描述 Full 模型，后续章节中的属性识别和描述生成属于研究规划。
 
 ## 1. 项目目标与范围
 
@@ -439,18 +529,18 @@ $$
 
 ### 10.1 当前分割训练
 
-当前 `losses.py` 实际使用：
+在同时提供两个粗分割输出时，`losses.py` 使用以下损失。
 
 $$
 \mathcal L=\mathcal L_{seg}
 +0.4\frac{\mathcal L_{coarse}+\mathcal L_{mid}}{2}
-+0.2\mathcal L_{boundary}
++0.2\alpha\mathcal L_{boundary}
 $$
 
 各项均为 Dice+BCE，边界 BCE 的正样本权重按有效区域统计并裁剪到 `[1,20]`。
 边界目标由真值 mask 通过形态学操作构造，半径为 2 个输入像素；padding 不参与损失。
 中间 coarse 和末端 coarse 先取平均再乘 0.4，避免增加监督头后将粗分割权重翻倍。
-关闭多尺度上下文时，仅使用末端 coarse 损失。没有属性、风险、文本或拓扑损失。
+单粗分割头的模型仅使用末端 coarse 损失。Full 的 $\alpha=1$，V1 和 Edge 按训练日程调整 $\alpha$。
 
 训练增强保留同步水平翻转、小角度旋转及对比度/亮度变化；增强版新增弹性形变、乘性散斑、
 增益/深度衰减和局部亮斑。弹性形变对图像与 mask 使用同一坐标场，mask 最近邻采样；
@@ -566,14 +656,16 @@ TTA 和阈值需在验证集确定后固定，是否提升 Dice 须实测；训�
 | `models/global_attention.py` | 深层 token 化与多层 self-attention | 已实现 |
 | `models/dsconv.py` | 连续累计偏移蛇形采样 | 已实现 |
 | `models/context_refinement.py` | 区域角色、窗口 cross-attention、门控与共享权重迭代 | 已实现 |
-| `models/unet.py` | 组合全局注意力、双尺度细化与四个输出分支 | 已实现 |
+| `models/edge_global.py` | 边缘门控、全局池化交叉注意力和有界修正 | 已实现 |
+| `models/relation_attention.py` | 批量窗口关系注意力及相对位置偏置 | 已实现 |
+| `models/unet.py` | 按配置组合主干、细化模块与监督头 | 已实现 |
 | `models/heads.py` | 末端 coarse、segmentation 和 boundary 头；中间头定义于 unet | 已实现 |
 | `losses.py` | 双 coarse 平均监督及分割/边界损失 | 已实现 |
 | `engine.py`、`train.py` | 数据加载、训练、验证、checkpoint | 已实现 |
 | `inference.py` | 可选翻转/多尺度概率 TTA | 已实现 |
 | `evaluate.py`、`predict.py` | 原图尺寸评估、mask/概率图/叠加图导出 | 已实现 |
 | `evaluation/metrics.py` | 分割/边界指标与患者级 bootstrap | 已实现 |
-| `tests/` | 算子、梯度、增强、TTA、兼容性等 24 项测试 | 已实现 |
+| `tests/` | 算子、梯度、增强、TTA、兼容性等 55 项测试 | 已实现 |
 | `report/schema.py` | 字段定义、来源与状态 | 未实现 |
 | `report/assembler.py` | 逐病灶事实组装与报告字段筛选 | 未实现 |
 | `report/generator.py` | 模板或条件文本解码器 | 未实现 |
@@ -581,8 +673,8 @@ TTA 和阈值需在验证集确定后固定，是否提升 Dice 须实测；训�
 
 - [x] 实现图像/mask 审计、患者组划分与普通 CNN 分割基线代码。
 - [x] 实现三层全局 attention、双尺度上下文与三步共享权重细化。
-- [x] 接入超声增强、可选 TTA，完成 24 项测试及小批量训练/评估/预测冒烟验证。
-- [ ] 完成正式训练、多 seed 与主要消融，验证收益和资源开销。
+- [x] 接入超声增强、可选 TTA，完成 55 项测试及小批量训练/评估/预测冒烟验证。
+- [ ] 完成 Edge Global 和 Edge Local 的配对训练、多 seed 消融与跨中心评估。
 - [ ] 额外核查跨中心患者身份、病灶/切面配对及属性标签语义。
 - [ ] 建立模板报告基线。
 - [ ] 加入属性与风险头，校准概率和报告阈值。

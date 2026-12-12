@@ -1,0 +1,62 @@
+{
+  "data_root": "data",
+  "splits": "artifacts/splits",
+  "out": "runs/edge_local",
+  "seed": 42,
+  "size": 1024,
+  "batch_size": 16,
+  "workers": 16,
+  "cpu_threads": 4,
+  "epochs": 100,
+  "lr": 0.0003,
+  "weight_decay": 0.0001,
+  "amp": true,
+  "model": {
+    "base": 64,
+    "global_attention": true,
+    "heads": 4,
+    "depth": 3,
+    "model_version": "edge_global",
+    "edge_global": {
+      "dim": 32,
+      "grid": 4,
+      "use_context": false
+    }
+  },
+  "loss": {
+    "coarse_weight": 0.4,
+    "boundary_weight": 0.2,
+    "boundary_radius": 2
+  },
+  "augmentation": {
+    "elastic_prob": 0.25,
+    "elastic_alpha": 0.02,
+    "elastic_sigma": 0.04,
+    "speckle_prob": 0.35,
+    "speckle_std": 0.15,
+    "gain_prob": 0.35,
+    "gain_range": [
+      0.8,
+      1.2
+    ],
+    "attenuation_max": 0.35,
+    "bright_spot_prob": 0.2,
+    "bright_spot_strength": 0.25
+  },
+  "upscale": false,
+  "resize_filter": "lanczos",
+  "model_version": "edge_global",
+  "min_lr": 0.0,
+  "warmup_epochs": 15,
+  "relation_ramp_epochs": 10,
+  "accumulate_steps": 1,
+  "grad_clip_norm": 1.0,
+  "label_dictionary": {
+    "background": 0,
+    "target_nodule": 1
+  },
+  "inference": {
+    "threshold": 0.5,
+    "tta": false
+  }
+}

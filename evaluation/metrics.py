@@ -3,8 +3,10 @@ import numpy as np
 from scipy.ndimage import binary_erosion, distance_transform_edt
 
 
-def segmentation_metrics(prediction, target, tolerance=2.):
+def segmentation_metrics(prediction, target, tolerance=2., valid=None):
     p, y = np.asarray(prediction, bool), np.asarray(target, bool)
+    field = np.ones_like(y, dtype=bool) if valid is None else np.asarray(valid, dtype=bool)
+    p, y = p & field, y & field
     a, b, intersection = int(p.sum()), int(y.sum()), int((p & y).sum())
     dice = 2*intersection/(a+b) if a+b else 1.
     union = a+b-intersection
@@ -12,19 +14,27 @@ def segmentation_metrics(prediction, target, tolerance=2.):
     result = {'dice':dice, 'iou':iou, 'target_empty':not bool(b), 'prediction_empty':not bool(a)}
     if not a or not b:
         both_empty = not (a or b)
-        result.update(hd95_px=0. if both_empty else None,
+        result.update(hd95_px=None,
                       boundary_f1=1. if both_empty else 0., surface_dice=1. if both_empty else 0.,
-                      surface_distance_undefined=not both_empty)
+                      surface_distance_undefined=True, hd95_failure=not both_empty)
         return result
     edge_p = p & ~binary_erosion(p, border_value=0)
     edge_y = y & ~binary_erosion(y, border_value=0)
+    if valid is not None:
+        observable = binary_erosion(field, border_value=0)
+        edge_p &= observable
+        edge_y &= observable
+    if not edge_p.any() or not edge_y.any():
+        result.update(hd95_px=None, boundary_f1=0., surface_dice=0.,
+                      surface_distance_undefined=True, hd95_failure=True)
+        return result
     dp = distance_transform_edt(~edge_y)[edge_p]
     dy = distance_transform_edt(~edge_p)[edge_y]
     precision, recall = float((dp<=tolerance).mean()), float((dy<=tolerance).mean())
     result.update(hd95_px=float(np.percentile(np.concatenate([dp,dy]),95)),
         boundary_f1=2*precision*recall/(precision+recall) if precision+recall else 0.,
         surface_dice=float(((dp<=tolerance).sum()+(dy<=tolerance).sum())/(len(dp)+len(dy))),
-        surface_distance_undefined=False)
+        surface_distance_undefined=False, hd95_failure=False)
     return result
 
 
@@ -35,6 +45,9 @@ def mean_metrics(rows):
         values = [r[name] for r in rows if r[name] is not None]
         result[name] = float(np.mean(values)) if values else None
     result['undefined_hd95_count'] = sum(r['hd95_px'] is None for r in rows)
+    result['hd95_failure_count'] = sum(r.get('hd95_failure', False) for r in rows)
+    result['hd95_failure_rate'] = result['hd95_failure_count']/max(len(rows),1)
+    result['hd95_aggregation'] = 'finite cases only; see failure count/rate; both-empty is not applicable'
     return result
 
 

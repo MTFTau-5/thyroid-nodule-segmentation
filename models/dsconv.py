@@ -25,7 +25,7 @@ class DSConv(nn.Module):
         self.norm = nn.GroupNorm(groups(cout), cout)
 
     def cumulative_offsets(self, x):
-        raw = self.offset(x).tanh() * self.extend_scope
+        raw = self.offset(x).float().tanh() * self.extend_scope
         c = self.kernel_size // 2
         if not self.deform:
             return raw * 0

@@ -1,6 +1,7 @@
 """Shared runtime utilities; no clinical-label or language modules."""
 from collections import defaultdict
 from itertools import islice
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -30,13 +31,14 @@ def seed_worker(_):
 
 
 def loader(config, split, training=False):
-    dataset = SegmentationDataset(config['data_root'], Path(config['splits'])/f'{split}.jsonl',
+    dataset = SegmentationDataset(config['data_root'], config.get('manifest') or Path(config['splits'])/f'{split}.jsonl',
                                    config['size'], training, config.get('upscale',True),
-                                   config.get('resize_filter','bilinear'), config.get('augmentation'))
+                                   config.get('resize_filter','bilinear'), config.get('augmentation'),
+                                   split if config.get('manifest') else None)
     gen = torch.Generator().manual_seed(config['seed'])
     return DataLoader(dataset, batch_size=config['batch_size'] if training else 1,
         shuffle=training, num_workers=config.get('workers',0), pin_memory=False,
-        worker_init_fn=seed_worker, generator=gen, persistent_workers=config.get('workers',0)>0)
+        worker_init_fn=seed_worker, generator=gen, persistent_workers=False)
 
 
 def checkpoint_model(path, device):
@@ -44,6 +46,7 @@ def checkpoint_model(path, device):
     checkpoint = torch.load(path, map_location='cpu', weights_only=False)
     model = ThyroidSegmentation(**checkpoint['config']['model']).to(device)
     model.load_state_dict(checkpoint['model'])
+    model.relation_alpha = checkpoint.get('relation_alpha', 1.)
     return model.eval(), checkpoint
 
 
@@ -70,8 +73,9 @@ def validate(model, batches, device, threshold=.5, tolerance=2., limit=None, mas
             x = batch['image'].to(device)
             if device.type == 'cuda': torch.cuda.synchronize()
             start = time.perf_counter()
-            output = model(x) if criterion is not None else None
-            probability = predict_probability(model, x, tta_scales, tta_flip, output)
+            valid = batch['valid'].to(device)
+            output = model(x, valid=valid) if criterion is not None else None
+            probability = predict_probability(model, x, tta_scales, tta_flip, output, valid=valid)
             if device.type == 'cuda': torch.cuda.synchronize()
             seconds += time.perf_counter()-start
             if criterion is not None:
@@ -87,8 +91,13 @@ def validate(model, batches, device, threshold=.5, tolerance=2., limit=None, mas
                 with Image.open(batches.dataset.root/sample['mask']) as im:
                     target = np.asarray(im.convert('L'))>0
                 prediction = prob >= threshold
-                metrics = segmentation_metrics(prediction,target,tolerance)
-                metrics.update(image=sample['image'], patient_id=sample['patient_id'], centre=sample['centre'])
+                field = None
+                if sample.get('valid_path'):
+                    with Image.open(batches.dataset.root/sample['valid_path']) as im:
+                        field = np.asarray(im.convert('L'))>0
+                metrics = segmentation_metrics(prediction,target,tolerance,valid=field)
+                metrics.update(image=sample['image'], patient_id=sample['patient_id'], centre=sample['centre'],
+                               lesion_id=sample.get('lesion_id') or None)
                 rows.append(metrics)
                 dice_sum += metrics['dice']; iou_sum += metrics['iou']
                 if masks_dir:
@@ -105,5 +114,73 @@ def validate(model, batches, device, threshold=.5, tolerance=2., limit=None, mas
         threshold=threshold, surface_tolerance_px=tolerance, distance_unit='original image pixels',
         mean_inference_ms=seconds/max(len(rows),1)*1000,
         tta={'scales':list(tta_scales), 'horizontal_flip':tta_flip})
+    patients, lesions = defaultdict(list), defaultdict(list)
+    for row in rows:
+        patients[row['patient_id']].append(row)
+        if row.get('lesion_id'):
+            lesions[(row['patient_id'],row['lesion_id'])].append(row)
+    result['per_patient'] = {k:mean_metrics(v) for k,v in patients.items()}
+    result['per_lesion'] = {'/'.join(k):mean_metrics(v) for k,v in lesions.items()}
+    result['patient_mean_dice'] = float(np.mean([v['dice'] for v in result['per_patient'].values()]))
     if criterion is not None: result['losses'] = {k:v/seen for k,v in losses.items()}
     return result, rows
+
+
+def load_matching_weights(model, path):
+    saved = torch.load(path, map_location='cpu', weights_only=False)['model']
+    current = model.state_dict()
+    loaded = {k:v for k,v in saved.items() if k in current and current[k].shape == v.shape}
+    skipped = {k:('missing key' if k not in current else f'shape {tuple(v.shape)} != {tuple(current[k].shape)}')
+               for k,v in saved.items() if k not in loaded}
+    model.load_state_dict(loaded, strict=False)
+    report = dict(loaded=sorted(loaded), skipped=skipped, initialized=sorted(set(current)-set(loaded)))
+    print(json.dumps(report, indent=2), flush=True)
+    return report
+
+
+def relation_schedule(epoch, warmup=15, ramp=10):
+    """epoch is zero based; epoch 16 => 0.1 for defaults."""
+    if epoch < warmup:
+        return 0.
+    return min(1., (epoch - warmup + 1) / max(1, ramp))
+
+
+def split_hash(config):
+    """Hash the exact persisted manifests, including order and identifiers."""
+    digest = hashlib.sha256()
+    paths = [Path(config['manifest'])] if config.get('manifest') else [Path(config['splits'])/f'{s}.jsonl' for s in ('train','val','test')]
+    for path in paths:
+        digest.update(path.name.encode()); digest.update(b'\0'); digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def geometry_diagnostics(output):
+    debug = output.get('debug', {})
+    if not debug:
+        return {}
+    roles, dv = debug['roles'].detach().float(), debug['distance_valid'].detach().float()
+    valid = roles.sum(1, keepdim=True) > 0
+    count = valid.sum().clamp_min(1)
+    coarse = output['coarse'].detach().float().sigmoid()
+    result = {'distance_valid_fraction':float(dv.sum()/count),
+              'valid_token_fraction':float(valid.float().mean()),
+              'gate_mean':float((debug['gate'].detach().float()*valid).sum()/(count*debug['gate'].shape[1])),
+              'global_token_valid_fraction':float(debug['global_valid'].float().mean()) if debug['global_valid'].numel() else 0.,
+              'empty_coarse_fraction':float((((coarse>=.5) & torch.nn.functional.interpolate(valid.float(), coarse.shape[-2:], mode='nearest').bool()).flatten(1).sum(1)==0).float().mean())}
+    for i in range(4):
+        result[f'role_{i}_mass'] = float(roles[:, i].sum())
+    for key in ('offset_x', 'offset_y'):
+        if key in debug:
+            result[key+'_mean_abs'] = float(debug[key].detach().abs().mean())
+    return result
+
+
+def resume_model_config(config):
+    """Ignore only the runtime window grouping; architecture stays strict."""
+    from copy import deepcopy
+    result = deepcopy(config)
+    if result.get('model_version', 'legacy') == 'relation_v1':
+        relation = result.get('relation')
+        if relation is not None:
+            relation.pop('window_chunk_size', None)
+    return result

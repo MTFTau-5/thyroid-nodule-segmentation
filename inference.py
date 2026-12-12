@@ -13,7 +13,7 @@ def validate_scales(scales):
 
 
 @torch.inference_mode()
-def predict_probability(model, image, scales=(1.,), horizontal_flip=False, output=None):
+def predict_probability(model, image, scales=(1.,), horizontal_flip=False, output=None, valid=None, key="segmentation"):
     scales = validate_scales(scales)
     shape = image.shape[-2:]
     probability_sum, count = None, 0
@@ -21,12 +21,16 @@ def predict_probability(model, image, scales=(1.,), horizontal_flip=False, outpu
         scaled_shape = shape if scale == 1. else tuple(max(32, round(side*scale/32)*32) for side in shape)
         scaled = image if scaled_shape == shape else F.interpolate(
             image, size=scaled_shape, mode='bilinear', align_corners=False)
+        scaled_valid = None if valid is None else (valid if scaled_shape == shape else
+            F.interpolate(valid.float(), size=scaled_shape, mode='area') >= 1-1e-6)
         for flipped in ((False, True) if horizontal_flip else (False,)):
             if not flipped and scaled_shape == shape and output is not None:
                 prediction = output
             else:
-                prediction = model(scaled.flip(-1) if flipped else scaled)
-            probability = prediction['segmentation'].float().sigmoid()
+                view = scaled.flip(-1) if flipped else scaled
+                field = scaled_valid.flip(-1) if flipped and scaled_valid is not None else scaled_valid
+                prediction = model(view) if field is None else model(view, valid=field)
+            probability = prediction[key].float().sigmoid()
             if flipped:
                 probability = probability.flip(-1)
             if probability.shape[-2:] != shape:

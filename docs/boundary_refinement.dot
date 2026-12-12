@@ -1,0 +1,49 @@
+digraph Refinement {
+    graph [rankdir=TB, bgcolor="#f8fafc", pad="0.4", nodesep="0.4", ranksep="0.5", splines=polyline,
+           fontname="Noto Sans CJK SC", fontsize=24, fontcolor="#0f172a", labelloc=t,
+           label="边界细化模块 · 单步内部结构与三步迭代\nRmid：C=128, H=W=128 | Rfinal：C=64, H=W=256"];
+    node [shape=box, style="rounded,filled", fillcolor="white", color="#cbd5e1", penwidth=1.5,
+          fontname="Noto Sans CJK SC", fontsize=13, fontcolor="#0f172a", margin="0.18,0.12"];
+    edge [color="#64748b", penwidth=1.6, arrowsize=0.75, fontname="Noto Sans CJK SC", fontsize=11, fontcolor="#475569"];
+
+    coarse [label="同尺度 coarse logits\n由进入模块前的 X₀ 预测\n三步中保持不变", fillcolor="#fef3c7"];
+    input [label="当前步输入 Xₜ\nC × H × W", fillcolor="#dbeafe"];
+    probability [label="P = detach(sigmoid(coarse))\n仅阻断角色图路径的梯度\ncoarse 头仍由辅助损失训练", fillcolor="#fef3c7"];
+    roles [label="软几何角色图 · 3 × H × W\nr=2；膨胀 D 与腐蚀 E\nR = [E(P), D(P)−E(P), D(P)−P]", fillcolor="#fef3c7"];
+    regular [label="普通卷积分支\nConvBlock：C → C", fillcolor="#dbeafe"];
+    snake_x [label="DSConv-x\n连续累计偏移 · kernel=9\n采样 → 卷积聚合 → GN + SiLU", fillcolor="#ffedd5"];
+    snake_y [label="DSConv-y\n连续累计偏移 · kernel=9\n采样 → 卷积聚合 → GN + SiLU", fillcolor="#ffedd5"];
+    fuse [label="Concat 三分支 + 1×1 Conv\n3C → C\n边界查询特征 B", fillcolor="#ffedd5"];
+    attention [label="LocalCrossAttention\nQ = Wq(B)\nK = Wk(Xₜ) + RoleEmbed(R)\nV = Wv(Xₜ)\n不重叠 9×9 窗口 · 4 heads\n相对位置偏置 + padding key mask\nB′ = B + Wo(Attention(Q,K,V))", fillcolor="#ede9fe", color="#8b5cf6"];
+    gate [label="门控\ng = sigmoid(Conv1×1([Xₜ, B′]))", fillcolor="#dcfce7"];
+    project [label="特征投影\nZ = Conv1×1(B′)", fillcolor="#dcfce7"];
+    residual [label="门控残差更新\nXₜ₊₁ = Xₜ + g ⊙ Z", fillcolor="#dcfce7", color="#22c55e"];
+    boundary [label="本步边界特征 B′\n末端第 3 步的 B′ → boundary 头\n中间尺度的边界特征不单独输出", fillcolor="#ccfbf1"];
+    recurrence [label="迭代展开：t = 0, 1, 2\nX₀ → Rθ(X₀, coarse) → X₁ → Rθ(X₁, coarse) → X₂ → Rθ(X₂, coarse) → X₃\n同尺度共享 θ；每一步以新特征重新预测 DSConv 偏移\nRmid 与 Rfinal 不共享参数；模块输出为 (X₃, B₃)", fillcolor="#e2e8f0"];
+    note [shape=note, label="DSConv 中心偏移固定为 0，其余偏移向两侧累计；采样用 grid_sample\n本次为特征迭代细化，未引入拓扑损失或显式轮廓跟踪\n软角色是重叠几何角色，不是组织类别", fillcolor="white", fontsize=12];
+
+    {rank=same; input; coarse;}
+    {rank=same; regular; snake_x; snake_y; probability;}
+    {rank=same; fuse; roles;}
+    {rank=same; gate; project; boundary;}
+    input -> regular;
+    input -> snake_x;
+    input -> snake_y;
+    coarse -> probability -> roles [color="#d97706", style=dashed];
+    regular -> fuse;
+    snake_x -> fuse;
+    snake_y -> fuse;
+    fuse -> attention [label="Q 源 / 边界残差"];
+    input -> attention [label="K、V 源", color="#3b82f6"];
+    roles -> attention [label="RoleEmbed", color="#d97706", style=dashed];
+    attention -> gate [label="B′"];
+    attention -> project;
+    attention -> boundary;
+    input -> gate [label="Xₜ", color="#3b82f6"];
+    gate -> residual [label="g"];
+    project -> residual [label="Z"];
+    input -> residual [label="identity", color="#3b82f6"];
+    residual -> recurrence;
+    boundary -> recurrence [style=dotted, label="最后一步保留"];
+    recurrence -> note [style=invis];
+}

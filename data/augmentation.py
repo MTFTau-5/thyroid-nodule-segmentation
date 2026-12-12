@@ -26,9 +26,10 @@ class UltrasoundAugmentation:
         self.gain_prob, self.gain_range, self.attenuation_max = gain_prob, gain_range, attenuation_max
         self.bright_spot_prob, self.bright_spot_strength = bright_spot_prob, bright_spot_strength
 
-    def __call__(self, image, mask):
+    def __call__(self, image, mask, valid=None):
         pixels = np.asarray(image, dtype=np.float32) / 255.
         target = np.asarray(mask, dtype=np.uint8)
+        field = np.asarray(valid, dtype=np.uint8) if valid is not None else None
         height, width = pixels.shape
         rows, columns = np.meshgrid(np.arange(height, dtype=np.float32),
                                     np.arange(width, dtype=np.float32), indexing='ij')
@@ -43,6 +44,8 @@ class UltrasoundAugmentation:
             coordinates = (rows + displacements[0], columns + displacements[1])
             pixels = map_coordinates(pixels, coordinates, order=1, mode='reflect')
             target = map_coordinates(target, coordinates, order=0, mode='reflect')
+            if field is not None:
+                field = map_coordinates(field, coordinates, order=0, mode='constant', cval=0)
         if random.random() < self.speckle_prob:
             noise = np.random.normal(0, self.speckle_std, pixels.shape).astype(np.float32)
             pixels = pixels * (1 + noise)
@@ -57,4 +60,5 @@ class UltrasoundAugmentation:
             spot = np.exp(-((rows-centre_row)**2 + (columns-centre_column)**2)/(2*radius**2))
             pixels = pixels + random.uniform(0, self.bright_spot_strength)*spot
         pixels = np.rint(np.clip(pixels, 0, 1)*255).astype(np.uint8)
-        return Image.fromarray(pixels), Image.fromarray(target)
+        result = (Image.fromarray(pixels), Image.fromarray(target))
+        return result if field is None else (*result, Image.fromarray(field))

@@ -1,0 +1,82 @@
+{
+  "model_version": "relation_v1",
+  "data_root": "data",
+  "splits": "artifacts/splits",
+  "out": "runs/relation_v1_a4",
+  "seed": 42,
+  "size": 512,
+  "batch_size": 2,
+  "workers": 0,
+  "cpu_threads": 4,
+  "epochs": 150,
+  "warmup_epochs": 15,
+  "relation_ramp_epochs": 10,
+  "accumulate_steps": 4,
+  "lr": 0.0001,
+  "min_lr": 1e-06,
+  "weight_decay": 0.0001,
+  "grad_clip_norm": 1.0,
+  "amp": true,
+  "model": {
+    "model_version": "relation_v1",
+    "base": 32,
+    "global_attention": true,
+    "heads": 4,
+    "depth": 1,
+    "relation": {
+      "dim": 64,
+      "heads": 4,
+      "ffn_dim": 256,
+      "window_size": 8,
+      "shifts": [
+        0,
+        4
+      ],
+      "global_grid": [
+        4,
+        4
+      ],
+      "role_radius": 2,
+      "distance_clip": 16,
+      "global_min_mass": 1.0,
+      "relative_bias_hidden": 32,
+      "window_chunk_size": 64,
+      "checkpoint_attention": true,
+      "gate_bias": -2.0,
+      "snake_enabled": true,
+      "kernel_size": 9,
+      "offset_step_scale": 1.0,
+      "enabled": true,
+      "use_roles": true,
+      "use_distance": false,
+      "use_global": true
+    }
+  },
+  "loss": {
+    "coarse_weight": 0.4,
+    "boundary_weight": 0.2,
+    "boundary_radius": 2
+  },
+  "augmentation": {
+    "elastic_prob": 0,
+    "speckle_prob": 0.35,
+    "speckle_std": 0.08,
+    "gain_prob": 0.35,
+    "gain_range": [
+      0.9,
+      1.1
+    ],
+    "attenuation_max": 0.1,
+    "bright_spot_prob": 0
+  },
+  "upscale": true,
+  "resize_filter": "bilinear",
+  "label_dictionary": {
+    "background": 0,
+    "target_nodule": 1
+  },
+  "inference": {
+    "threshold": 0.5,
+    "tta": false
+  }
+}

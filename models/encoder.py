@@ -41,12 +41,21 @@ class Decoder(nn.Module):
             ConvBlock(base * 4 + base * 2, base * 2),
             ConvBlock(base * 2 + base, base)])
 
-    def forward(self, x, skips, mid_refine=None, mid_head=None, return_coarse=False):
+    def forward(self, x, skips, mid_refine=None, mid_head=None, return_coarse=False,
+                valid=None, relation_alpha=1.):
         intermediate_coarse = None
         for index, (block, skip) in enumerate(zip(self.blocks, reversed(skips))):
             x = F.interpolate(x, size=skip.shape[-2:], mode='bilinear', align_corners=False)
             x = block(torch.cat([x, skip], dim=1))
-            if index == 1 and mid_refine is not None:
+            if index == 1 and mid_head is not None:
                 intermediate_coarse = mid_head(x)
-                x, _ = mid_refine(x, intermediate_coarse)
+                if mid_refine is None:
+                    continue  # Auxiliary supervision without changing decoder features.
+                if valid is None:
+                    x, _ = mid_refine(x, intermediate_coarse)
+                elif relation_alpha != 0:
+                    from .region_geometry import conservative_downsample
+                    mid_valid = conservative_downsample(valid, x.shape[-2:])
+                    x, _, _ = mid_refine(x, intermediate_coarse, mid_valid, relation_alpha)
+
         return (x, intermediate_coarse) if return_coarse else x

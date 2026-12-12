@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 import random
@@ -14,8 +15,16 @@ RESIZE_FILTERS = {"bilinear": BILINEAR, "lanczos": Image.Resampling.LANCZOS}
 
 
 def load_manifest(path):
-    with open(path, encoding='utf-8') as f:
-        rows = [json.loads(line) for line in f if line.strip()]
+    with open(path, encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f)) if Path(path).suffix.lower() == '.csv' else [json.loads(line) for line in f if line.strip()]
+    for row in rows:
+        for source, destination in (('image_path', 'image'), ('mask_path', 'mask'), ('center_id', 'centre')):
+            if source in row:
+                row[destination] = row[source]
+        if not row.get('patient_id'):
+            raise ValueError('manifest requires a reliable patient_id')
+        row.setdefault('group_id', row['patient_id'])
+        row.setdefault('centre', 'unknown')
     if not rows:
         raise ValueError(f'empty manifest: {path}')
     return rows
@@ -49,7 +58,9 @@ def letterbox(image, mask=None, size=512, upscale=True, resize_filter="bilinear"
     valid = np.zeros((size,size), dtype=np.float32)
     valid[top:top+nh,left:left+nw] = 1
     geometry = {'original_width':w, 'original_height':h, 'width':nw, 'height':nh,
-                'left':left, 'top':top, 'input_size':size, 'upscale':upscale, 'resize_filter':resize_filter}
+                'left':left, 'top':top, 'input_size':size, 'upscale':upscale, 'resize_filter':resize_filter,
+                'original_hw':[h,w], 'resized_hw':[nh,nw], 'pad_ltrb':[left,top,size-nw-left,size-nh-top],
+                'crop_xyxy':[0,0,w,h], 'scale_xy':[nw/w,nh/h]}
     return canvas, target, valid, geometry
 
 
@@ -62,10 +73,14 @@ def restore(array, geometry, mask=False):
 
 class SegmentationDataset(Dataset):
     def __init__(self, root, manifest, size=512, augment=False, upscale=True, resize_filter="bilinear",
-                 augmentation=None):
+                 augmentation=None, split=None):
         if size < 32 or size % 32:
             raise ValueError('image size must be >=32 and divisible by 32')
         self.root, self.rows = Path(root), load_manifest(manifest)
+        if split is not None:
+            self.rows = [r for r in self.rows if r.get('split') == split]
+            if not self.rows:
+                raise ValueError(f'empty split: {split}')
         self.size, self.augment = size, augment
         self.upscale, self.resize_filter = upscale, resize_filter
         self.ultrasound_augmentation = (UltrasoundAugmentation(**augmentation)
@@ -82,18 +97,30 @@ class SegmentationDataset(Dataset):
             mask = im.convert('L')
         if image.size != mask.size:
             raise ValueError(f'image/mask size mismatch: {row["image"]}')
+        field = Image.new('L', image.size, 255)
+        if row.get('valid_path'):
+            if (self.root/row['valid_path']).resolve() == (self.root/row['mask']).resolve():
+                raise ValueError('valid_path must be independent of the lesion ground truth')
+            with Image.open(self.root/row['valid_path']) as im:
+                field = im.convert('L')
+            if field.size != image.size:
+                raise ValueError('image/valid size mismatch')
         if self.augment:
             if random.random() < .5:
-                image, mask = ImageOps.mirror(image), ImageOps.mirror(mask)
+                image, mask, field = ImageOps.mirror(image), ImageOps.mirror(mask), ImageOps.mirror(field)
             # Geometry changes are always shared by image and target.
             angle = random.uniform(-10,10)
             image = image.rotate(angle, resample=BILINEAR)
             mask = mask.rotate(angle, resample=NEAREST)
+            field = field.rotate(angle, resample=NEAREST)
             image = ImageEnhance.Contrast(image).enhance(random.uniform(.85,1.15))
             image = ImageEnhance.Brightness(image).enhance(random.uniform(.9,1.1))
             if self.ultrasound_augmentation is not None:
-                image, mask = self.ultrasound_augmentation(image, mask)
+                image, mask, field = self.ultrasound_augmentation(image, mask, field)
         image, mask, valid, geometry = letterbox(image, mask, self.size, self.upscale, self.resize_filter)
+        field_canvas = Image.new('L', (self.size, self.size), 0)
+        field_canvas.paste(field.resize((geometry['width'], geometry['height']), NEAREST), (geometry['left'], geometry['top']))
+        valid *= (np.asarray(field_canvas) > 0)
         x = np.asarray(image, dtype=np.float32).copy()/255.
         y = (np.asarray(mask)>0).astype(np.float32)
         return dict(image=torch.from_numpy(x[None]), mask=torch.from_numpy(y[None]),

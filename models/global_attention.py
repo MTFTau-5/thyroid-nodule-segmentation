@@ -17,9 +17,18 @@ class GlobalAttention(nn.Module):
                                            activation='gelu', batch_first=True, norm_first=True)
         self.layers = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False)
 
-    def forward(self, x):
+    def forward(self, x, valid=None):
         x = self.proj(x)
         b, c, h, w = x.shape
         pos = F.interpolate(self.position, (h, w), mode='bilinear', align_corners=False)
         tokens = (x + pos).flatten(2).transpose(1, 2)
-        return self.layers(tokens).transpose(1, 2).reshape(b, c, h, w)
+        if valid is None:
+            return self.layers(tokens).transpose(1, 2).reshape(b, c, h, w)
+        field = F.adaptive_avg_pool2d(valid.float(), (h,w)) >= 1-1e-6
+        active = field.flatten(1)
+        tokens = tokens.masked_fill(~active[...,None], 0)
+        safe = active.clone()
+        safe[:,0] |= ~safe.any(1)
+        result = self.layers(tokens, src_key_padding_mask=~safe)
+        result = result.masked_fill(~active[...,None], 0)
+        return result.transpose(1,2).reshape(b,c,h,w)

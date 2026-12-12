@@ -1,0 +1,64 @@
+digraph Model {
+    graph [rankdir=TB, bgcolor="#f8fafc", pad="0.45", nodesep="0.45", ranksep="0.55", splines=polyline,
+           fontname="Noto Sans CJK SC", fontsize=24, fontcolor="#0f172a", labelloc=t,
+           label="甲状腺超声分割网络 · 当前增强版\nconfigs/full.json | base=64 · heads=4 · depth=3\n尺寸记法：C × H × W；省略 batch 维"];
+    node [shape=box, style="rounded,filled", fillcolor="white", color="#cbd5e1", penwidth=1.5,
+          fontname="Noto Sans CJK SC", fontsize=13, fontcolor="#0f172a", margin="0.18,0.13"];
+    edge [color="#64748b", penwidth=1.7, arrowsize=0.75, fontname="Noto Sans CJK SC", fontsize=11, fontcolor="#475569"];
+
+    input [label="灰度输入\n1 × 1024 × 1024", fillcolor="#e2e8f0", group=encoder];
+    stem [label="Stem · 3×3 Conv, stride 2 + SiLU\n32 × 512 × 512", fillcolor="#dbeafe", group=encoder];
+    encoder1 [label="Encoder 1 · ConvBlock, stride 2\n64 × 256 × 256", fillcolor="#dbeafe", group=encoder];
+    encoder2 [label="Encoder 2 · ConvBlock, stride 2\n128 × 128 × 128", fillcolor="#dbeafe", group=encoder];
+    encoder3 [label="Encoder 3 · ConvBlock, stride 2\n256 × 64 × 64", fillcolor="#dbeafe", group=encoder];
+    encoder4 [label="Encoder 4 · ConvBlock, stride 2\n512 × 32 × 32", fillcolor="#dbeafe", group=encoder];
+
+    global [label="全局注意力 · GlobalAttention\n1×1 Conv：512 → 256\n可插值位置嵌入 → 1024 tokens\nTransformer Encoder ×3\n4 heads · FFN=1024 · pre-norm\n256 × 32 × 32", fillcolor="#ede9fe", color="#8b5cf6", group=decoder];
+    decoder1 [label="Decoder 1\n双线性上采样 + Concat(E3)\nConvBlock：512 → 256\n256 × 64 × 64", fillcolor="#dcfce7", group=decoder];
+    decoder2 [label="Decoder 2\n双线性上采样 + Concat(E2)\nConvBlock：384 → 128\n128 × 128 × 128", fillcolor="#dcfce7", group=decoder];
+    mid [label="中间尺度边界细化 Rmid\n128 通道 · 128×128 网格\n蛇形分支 + 窗口交叉注意力\n共享权重迭代 ×3", fillcolor="#ffedd5", color="#f97316", group=decoder];
+    decoder3 [label="Decoder 3\n双线性上采样 + Concat(E1)\nConvBlock：192 → 64\n64 × 256 × 256", fillcolor="#dcfce7", group=decoder];
+    final [label="末端边界细化 Rfinal\n64 通道 · 256×256 网格\n蛇形分支 + 窗口交叉注意力\n共享权重迭代 ×3\n输出：特征 X₃ 与边界特征 B₃", fillcolor="#ffedd5", color="#f97316", group=decoder];
+
+    mid_coarse [label="中间粗分割头 · 1×1 Conv\n128 → 1\nintermediate_coarse", fillcolor="#fef3c7", group=auxiliary];
+    coarse [label="末端粗分割头 · 1×1 Conv\n64 → 1\ncoarse", fillcolor="#fef3c7", group=auxiliary];
+    seg_head [label="精分割头 · 1×1 Conv\n64 → 1\nsegmentation", fillcolor="#ccfbf1", group=heads];
+    boundary_head [label="边界头 · 1×1 Conv\n64 → 1\nboundary", fillcolor="#ccfbf1", group=heads];
+    output [label="所有输出：双线性恢复至输入尺寸\n每个 logits 张量：1 × 1024 × 1024\nsegmentation / boundary\ncoarse / intermediate_coarse", fillcolor="#e2e8f0", group=heads];
+    notes [shape=note, label="ConvBlock = (3×3 Conv + GroupNorm + SiLU) ×2\n下采样仅发生在块内第一个卷积\n蓝色虚线：encoder skip；橙色虚线：粗分割引导\n细化前的 coarse logits 同时接受监督\n两个尺度参数独立；每个尺度内三步共享权重", fillcolor="#ffffff", fontsize=12];
+    loss [shape=note, label="训练监督（不属于推理主干）\nL = Lseg + 0.4 × (Lcoarse + Lmid) / 2 + 0.2 × Lboundary\nDice+BCE；边界 BCE 使用正样本权重；padding 屏蔽\n推理：sigmoid 概率；可选水平翻转 / 多尺度 TTA\nTTA 在模型外完成概率平均，默认关闭", fillcolor="#ffffff", fontsize=12];
+
+    {rank=same; input; output;}
+    {rank=same; stem; final; seg_head; boundary_head;}
+    {rank=same; encoder1; decoder3; coarse;}
+    {rank=same; mid; notes;}
+    {rank=same; encoder2; decoder2; mid_coarse;}
+    {rank=same; encoder3; decoder1;}
+    {rank=same; encoder4; global; loss;}
+
+    input -> stem -> encoder1 -> encoder2 -> encoder3 -> encoder4 [weight=12];
+    encoder4 -> global [label="/32 瓶颈", weight=5];
+    output -> seg_head [style=invis, weight=10];
+    final -> decoder3 -> mid -> decoder2 -> decoder1 -> global [style=invis, weight=15];
+    global -> decoder1 [constraint=false, label="↑ ×2"];
+    decoder1 -> decoder2 [constraint=false, label="↑ ×2"];
+    decoder2 -> mid [constraint=false, label="特征 X₀"];
+    mid -> decoder3 [constraint=false, label="细化特征 X₃ · ↑ ×2"];
+    decoder3 -> final [constraint=false, label="特征 X₀"];
+
+    encoder1 -> decoder3 [color="#3b82f6", style=dashed, label="skip E1", weight=6];
+    encoder2 -> decoder2 [color="#3b82f6", style=dashed, label="skip E2", weight=6];
+    encoder3 -> decoder1 [color="#3b82f6", style=dashed, label="skip E3", weight=6];
+    decoder2 -> mid_coarse;
+    mid_coarse -> mid [constraint=false, color="#f97316", style=dashed, label="固定 coarse 引导"];
+    decoder3 -> coarse;
+    coarse -> final [constraint=false, color="#f97316", style=dashed, label="固定 coarse 引导"];
+    final -> seg_head [label="X₃"];
+    final -> boundary_head [label="B₃"];
+    seg_head -> output [constraint=false];
+    boundary_head -> output [constraint=false];
+    coarse -> output [constraint=false, color="#d97706", style=dotted];
+    mid_coarse -> output [constraint=false, color="#d97706", style=dotted];
+    global -> loss [style=invis];
+    mid -> notes [style=invis];
+}

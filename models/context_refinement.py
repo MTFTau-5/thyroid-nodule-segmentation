@@ -1,6 +1,7 @@
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 from .encoder import ConvBlock
 from .dsconv import DSConv
 
@@ -100,3 +101,77 @@ class BoundaryRefinement(nn.Module):
             boundary = self.context(boundary, x, roles(p, self.radius))
         gate = self.gate(torch.cat([x, boundary], 1)).sigmoid()
         return x + gate*self.proj(boundary), boundary
+
+
+class RelationV1Refinement(nn.Module):
+    """Relation refinement at one scale; repeated steps share module weights."""
+    def __init__(self, channels, dim=64, heads=4, ffn_dim=256, window_size=8,
+                 shifts=(0, 4), global_grid=(4, 4), role_radius=2, distance_clip=16,
+                 global_min_mass=1., gate_bias=-2., snake_enabled=True, kernel_size=9,
+                 offset_step_scale=1., enabled=True, use_roles=True, use_distance=True,
+                 use_global=True, steps=1, checkpoint_refinement=False, **attention_options):
+        super().__init__()
+        from .relation_attention import RegionCrossAttentionBlock
+        if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
+            raise ValueError('refinement steps must be a positive integer')
+        self.steps, self.checkpoint_refinement = steps, checkpoint_refinement
+        self.radius, self.distance_clip = role_radius, distance_clip
+        self.grid, self.min_mass = global_grid, global_min_mass
+        self.enabled, self.use_roles, self.use_distance, self.use_global = enabled, use_roles, use_distance, use_global
+        self.region_conv = ConvBlock(channels, channels)
+        self.ds_x = DSConv(channels, channels, kernel_size, 'x', offset_step_scale) if snake_enabled else ConvBlock(channels, channels)
+        self.ds_y = DSConv(channels, channels, kernel_size, 'y', offset_step_scale) if snake_enabled else ConvBlock(channels, channels)
+        self.boundary_proj = nn.Conv2d(channels*3, dim, 1)
+        self.context_proj = nn.Conv2d(channels, dim, 1)
+        self.layers = nn.ModuleList([RegionCrossAttentionBlock(dim, heads, ffn_dim, window_size, shift,
+            use_roles=use_roles, use_distance=use_distance, **attention_options) for shift in shifts] if enabled else [])
+        self.spatial_mix = ConvBlock(dim, dim) if not enabled else None
+        self.proj = nn.Conv2d(dim, channels, 1)
+        self.gate = nn.Conv2d(channels*2, channels, 1)
+        nn.init.constant_(self.gate.bias, gate_bias)
+        self.edge_head = nn.Conv2d(dim, 1, 1)
+
+    def forward(self, u, coarse, valid, alpha=1., debug=False):
+        from .region_geometry import build_roles, predicted_signed_distance
+        from .region_tokens import build_token_metadata
+        roles = build_roles(coarse, valid, self.radius)
+        distance, dv = predicted_signed_distance(coarse.detach().sigmoid(), valid, self.distance_clip)
+        meta = build_token_metadata(roles, distance, dv, valid)
+        # Coarse geometry stays fixed within one scale, as in legacy refinement.
+        # Feature extraction and the residual update consume the previous step.
+        for step in range(self.steps):
+            capture = debug and step == self.steps - 1
+            args = (u, valid, roles, distance, dv, meta, alpha, capture)
+            if self.checkpoint_refinement and self.training and torch.is_grad_enabled():
+                u, boundary, info = checkpoint(self.refine_once, *args, use_reentrant=False,
+                                               preserve_rng_state=False)
+            else:
+                u, boundary, info = self.refine_once(*args)
+        return u, boundary, info
+
+    def refine_once(self, u, valid, roles, distance, dv, meta, alpha, debug):
+        from .region_tokens import pool_global_by_role
+        region = self.region_conv(u)
+        boundary = self.boundary_proj(torch.cat((region, self.ds_x(u), self.ds_y(u)), 1)) * valid
+        context = self.context_proj(region)
+        global_values, global_meta, mass = pool_global_by_role(context, meta, self.grid, self.min_mass, self.use_roles)
+        if not self.use_global:
+            global_values, global_meta = global_values[:, :0], global_meta[:, :0]
+        if self.enabled:
+            for layer in self.layers:
+                boundary = layer(boundary, context, meta, (global_values, global_meta), debug=debug)
+        else:
+            boundary = self.spatial_mix(boundary) * valid
+        z = self.proj(boundary) * valid
+        gate = self.gate(torch.cat((u, z), 1)).sigmoid()
+        info = {}
+        if debug:
+            info = dict(roles=roles, distance=distance, distance_valid=dv, valid_low=valid,
+                        gate=gate, global_mass=mass, global_valid=global_meta[..., 8])
+            for i,layer in enumerate(self.layers):
+                if layer.sampled_attention is not None:
+                    info[f'attention_layer_{i}'] = layer.sampled_attention
+            if isinstance(self.ds_x, DSConv):
+                info['offset_x'] = self.ds_x.cumulative_offsets(u)
+                info['offset_y'] = self.ds_y.cumulative_offsets(u)
+        return u + alpha * gate * z, self.edge_head(boundary), info

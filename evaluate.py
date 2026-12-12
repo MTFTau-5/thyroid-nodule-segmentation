@@ -13,7 +13,7 @@ def main():
     p = argparse.ArgumentParser(description='Evaluate segmentation at original resolution')
     p.add_argument('--checkpoint',required=True)
     p.add_argument('--split',choices=('val','test'),default='test')
-    p.add_argument('--data-root'); p.add_argument('--splits'); p.add_argument('--out',default='artifacts/evaluation')
+    p.add_argument('--manifest'); p.add_argument('--data-root'); p.add_argument('--splits'); p.add_argument('--out',default='artifacts/evaluation')
     p.add_argument('--device',default='cpu'); p.add_argument('--threshold',type=float,default=.5)
     p.add_argument('--tolerance',type=float,default=2.)
     p.add_argument('--save-masks',action='store_true'); p.add_argument('--limit',type=int)
@@ -28,7 +28,9 @@ def main():
     config=ckpt['config'].copy()
     if args.data_root: config['data_root']=args.data_root
     if args.splits: config['splits']=args.splits
-    manifests=[load_manifest(Path(config['splits'])/f'{s}.jsonl') for s in ('train','val','test')]
+    if args.manifest: config['manifest']=args.manifest
+    manifests=([[r for r in load_manifest(config['manifest']) if r['split']==s] for s in ('train','val','test')]
+               if config.get('manifest') else [load_manifest(Path(config['splits'])/f'{s}.jsonl') for s in ('train','val','test')])
     assert_disjoint(*manifests)
     metrics,rows=validate(model,loader(config,args.split),device,args.threshold,args.tolerance,
         args.limit,str(Path(args.out)/'masks') if args.save_masks else None,
